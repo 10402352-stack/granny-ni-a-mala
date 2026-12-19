@@ -946,6 +946,21 @@
 <script>
 (function () {
   var BASE = "https://game.grannylegacy.org/grannylegacy-v2/";
+  var origFetch = window.fetch;
+window.fetch = function(url, opts) {
+  if (typeof url === "string" && !url.startsWith("http") && !url.startsWith("blob:") && !url.startsWith("data:")) {
+    url = BASE + url.replace(/^\/+/, "");
+  }
+  return origFetch.call(this, url, opts);
+};
+var origOpen = XMLHttpRequest.prototype.open;
+XMLHttpRequest.prototype.open = function(method, url) {
+  if (typeof url === "string" && !url.startsWith("http") && !url.startsWith("blob:") && !url.startsWith("data:")) {
+    arguments[1] = BASE + url.replace(/^\/+/, "");
+  }
+  return origOpen.apply(this, arguments);
+};
+
   var VER  = "?v=c2";
   var loaderUrl = BASE + "Build/WebGL.loader.js" + VER;
   var dataUrl   = BASE + "Build/WebGL.data.br" + VER;
