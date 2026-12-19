@@ -32,16 +32,886 @@
   #say{font-size:10px;color:#8FB99C;margin-top:6px;min-height:12px}
   #say.bad{color:#e0705f}
 </style>
+<script>
+  (function() {
+    'use strict';
+
+    // --- 0. LIMITADOR DE FPS ---
+    let targetFPS = 0;
+    let lastFrameTime = 0;
+
+    const origRAF = window.requestAnimationFrame;
+    window.requestAnimationFrame = function(callback) {
+        if (targetFPS <= 0) {
+            return origRAF.call(window, callback);
+        }
+        const interval = 1000 / targetFPS;
+        return origRAF.call(window, function(timestamp) {
+            if (timestamp - lastFrameTime >= interval - 1) {
+                lastFrameTime = timestamp;
+                callback(timestamp);
+            } else {
+                window.requestAnimationFrame(callback);
+            }
+        });
+    };
+
+    // --- 1. FIX PANTALLA COMPLETA ---
+    const origRequestFullscreen = Element.prototype.requestFullscreen || Element.prototype.webkitRequestFullscreen;
+    if (origRequestFullscreen) {
+        Element.prototype.requestFullscreen = function(...args) {
+            if (this.tagName === 'CANVAS' && document.body) {
+                return origRequestFullscreen.apply(document.body, args);
+            }
+            return origRequestFullscreen.apply(this, args);
+        };
+        if (Element.prototype.webkitRequestFullscreen) {
+            Element.prototype.webkitRequestFullscreen = Element.prototype.requestFullscreen;
+        }
+    }
+
+    // --- 2. AMPLIFICADOR DE AUDIO DIRECTO ---
+    let gainNode = null;
+    let currentVolume = 1.0;
+
+    const OriginalAudioContext = window.AudioContext || window.webkitAudioContext;
+    if (OriginalAudioContext) {
+        window.AudioContext = function(...args) {
+            const ctx = new OriginalAudioContext(...args);
+            const masterGain = ctx.createGain();
+            masterGain.gain.value = currentVolume;
+            masterGain.connect(ctx.destination);
+
+            const origConnect = AudioNode.prototype.connect;
+            AudioNode.prototype.connect = function(dest, ...rest) {
+                if (dest === ctx.destination && this !== masterGain) {
+                    return origConnect.call(this, masterGain, ...rest);
+                }
+                return origConnect.call(this, dest, ...rest);
+            };
+
+            gainNode = masterGain;
+            return ctx;
+        };
+        window.AudioContext.prototype = OriginalAudioContext.prototype;
+    }
+
+    const hookedElements = new WeakSet();
+    function hookMediaElements() {
+        document.querySelectorAll('audio, video').forEach(el => {
+            if (!hookedElements.has(el)) {
+                try {
+                    const ctx = new OriginalAudioContext();
+                    const source = ctx.createMediaElementSource(el);
+                    const gNode = ctx.createGain();
+                    gNode.gain.value = currentVolume;
+                    source.connect(gNode);
+                    gNode.connect(ctx.destination);
+                    hookedElements.add(el);
+                    el._customGain = gNode;
+                } catch (e) {}
+            } else if (el._customGain) {
+                el._customGain.gain.value = currentVolume;
+            }
+        });
+    }
+
+    function updateVolume(val) {
+        const parsed = Number(val);
+        if (isNaN(parsed) || parsed < 0) return;
+        currentVolume = parsed;
+        if (gainNode) {
+            gainNode.gain.value = currentVolume;
+        }
+        hookMediaElements();
+    }
+
+    // --- 3. INTERFAZ, 16 CROSSHAIRS, ARCO DECORATIVO, TURBO E, FPS, LIVESPLIT Y TECLADO ---
+    function initUI() {
+        if (window.self === window.top && document.querySelector('iframe')) {
+            return;
+        }
+
+        if (document.getElementById('gl-custom-crosshair')) return;
+
+        const styles = {
+            dot: (color, size) => `<div class="gl-ch-part-bg" style="width:${size}px;height:${size}px;background:${color};border-radius:50%;box-shadow:0 0 3px #000;"></div>`,
+            hollowDot: (color, size) => `<div class="gl-ch-part-border" style="width:${size * 1.6}px;height:${size * 1.6}px;border:1.5px solid ${color};border-radius:50%;box-shadow:0 0 2px #000;"></div>`,
+            cross: (color, size) => `
+                <div style="position:relative;width:${size * 3}px;height:${size * 3}px;">
+                    <div class="gl-ch-part-bg" style="position:absolute;top:50%;left:0;width:100%;height:${Math.max(2, size/3)}px;background:${color};transform:translateY(-50%);box-shadow:0 0 2px #000;"></div>
+                    <div class="gl-ch-part-bg" style="position:absolute;left:50%;top:0;height:100%;width:${Math.max(2, size/3)}px;background:${color};transform:translateX(-50%);box-shadow:0 0 2px #000;"></div>
+                </div>`,
+            miniCross: (color, size) => `
+                <div style="position:relative;width:${size * 2}px;height:${size * 2}px;">
+                    <div class="gl-ch-part-bg" style="position:absolute;top:50%;left:0;width:100%;height:1.5px;background:${color};transform:translateY(-50%);box-shadow:0 0 2px #000;"></div>
+                    <div class="gl-ch-part-bg" style="position:absolute;left:50%;top:0;height:100%;width:1.5px;background:${color};transform:translateX(-50%);box-shadow:0 0 2px #000;"></div>
+                </div>`,
+            crossDot: (color, size) => `
+                <div style="position:relative;width:${size * 3.5}px;height:${size * 3.5}px;">
+                    <div class="gl-ch-part-bg" style="position:absolute;top:50%;left:0;width:100%;height:2px;background:${color};transform:translateY(-50%);box-shadow:0 0 2px #000;"></div>
+                    <div class="gl-ch-part-bg" style="position:absolute;left:50%;top:0;height:100%;width:2px;background:${color};transform:translateX(-50%);box-shadow:0 0 2px #000;"></div>
+                    <div class="gl-ch-part-bg" style="position:absolute;top:50%;left:50%;width:${Math.max(4, size/1.5)}px;height:${Math.max(4, size/1.5)}px;background:${color};border-radius:50%;transform:translate(-50%,-50%);box-shadow:0 0 3px #000;"></div>
+                </div>`,
+            circle: (color, size) => `<div class="gl-ch-part-border" style="width:${size * 2.5}px;height:${size * 2.5}px;border:2px solid ${color};border-radius:50%;box-shadow:0 0 3px #000;"></div>`,
+            circleDot: (color, size) => `
+                <div class="gl-ch-part-border" style="width:${size * 3}px;height:${size * 3}px;border:2px solid ${color};border-radius:50%;display:flex;align-items:center;justify-content:center;box-shadow:0 0 3px #000;">
+                    <div class="gl-ch-part-bg" style="width:${Math.max(3, size/2)}px;height:${Math.max(3, size/2)}px;background:${color};border-radius:50%;"></div>
+                </div>`,
+            doubleCircle: (color, size) => `
+                <div class="gl-ch-part-border" style="width:${size * 3.6}px;height:${size * 3.6}px;border:1.5px solid ${color};border-radius:50%;display:flex;align-items:center;justify-content:center;box-shadow:0 0 3px #000;">
+                    <div class="gl-ch-part-border" style="width:${size * 1.8}px;height:${size * 1.8}px;border:1.5px solid ${color};border-radius:50%;display:flex;align-items:center;justify-content:center;">
+                        <div class="gl-ch-part-bg" style="width:3px;height:3px;background:${color};border-radius:50%;"></div>
+                    </div>
+                </div>`,
+            tactical: (color, size) => `
+                <div style="position:relative;width:${size * 4}px;height:${size * 4}px;">
+                    <div class="gl-ch-part-bg" style="position:absolute;top:50%;left:0;width:30%;height:2px;background:${color};transform:translateY(-50%);"></div>
+                    <div class="gl-ch-part-bg" style="position:absolute;top:50%;right:0;width:30%;height:2px;background:${color};transform:translateY(-50%);"></div>
+                    <div class="gl-ch-part-bg" style="position:absolute;left:50%;top:0;height:30%;width:2px;background:${color};transform:translateX(-50%);"></div>
+                    <div class="gl-ch-part-bg" style="position:absolute;left:50%;bottom:0;height:30%;width:2px;background:${color};transform:translateX(-50%);"></div>
+                </div>`,
+            tacticalDot: (color, size) => `
+                <div style="position:relative;width:${size * 4}px;height:${size * 4}px;">
+                    <div class="gl-ch-part-bg" style="position:absolute;top:50%;left:0;width:30%;height:2px;background:${color};transform:translateY(-50%);"></div>
+                    <div class="gl-ch-part-bg" style="position:absolute;top:50%;right:0;width:30%;height:2px;background:${color};transform:translateY(-50%);"></div>
+                    <div class="gl-ch-part-bg" style="position:absolute;left:50%;top:0;height:30%;width:2px;background:${color};transform:translateX(-50%);"></div>
+                    <div class="gl-ch-part-bg" style="position:absolute;left:50%;bottom:0;height:30%;width:2px;background:${color};transform:translateX(-50%);"></div>
+                    <div class="gl-ch-part-bg" style="position:absolute;top:50%;left:50%;width:3.5px;height:3.5px;background:${color};border-radius:50%;transform:translate(-50%,-50%);"></div>
+                </div>`,
+            xMark: (color, size) => `
+                <div style="position:relative;width:${size * 3}px;height:${size * 3}px;transform:rotate(45deg);">
+                    <div class="gl-ch-part-bg" style="position:absolute;top:50%;left:0;width:100%;height:2px;background:${color};transform:translateY(-50%);box-shadow:0 0 2px #000;"></div>
+                    <div class="gl-ch-part-bg" style="position:absolute;left:50%;top:0;height:100%;width:2px;background:${color};transform:translateX(-50%);box-shadow:0 0 2px #000;"></div>
+                </div>`,
+            openX: (color, size) => `
+                <div style="position:relative;width:${size * 3.8}px;height:${size * 3.8}px;transform:rotate(45deg);">
+                    <div class="gl-ch-part-bg" style="position:absolute;top:50%;left:0;width:30%;height:2px;background:${color};transform:translateY(-50%);"></div>
+                    <div class="gl-ch-part-bg" style="position:absolute;top:50%;right:0;width:30%;height:2px;background:${color};transform:translateY(-50%);"></div>
+                    <div class="gl-ch-part-bg" style="position:absolute;left:50%;top:0;height:30%;width:2px;background:${color};transform:translateX(-50%);"></div>
+                    <div class="gl-ch-part-bg" style="position:absolute;left:50%;bottom:0;height:30%;width:2px;background:${color};transform:translateX(-50%);"></div>
+                    <div class="gl-ch-part-bg" style="position:absolute;top:50%;left:50%;width:3px;height:3px;background:${color};border-radius:50%;transform:translate(-50%,-50%);"></div>
+                </div>`,
+            chevron: (color, size) => `
+                <svg width="${size * 4}" height="${size * 4}" viewBox="0 0 32 32">
+                    <polyline class="gl-ch-part-stroke" points="6,22 16,12 26,22" fill="none" stroke="${color}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+                    <circle class="gl-ch-part-fill" cx="16" cy="17" r="1.5" fill="${color}" />
+                </svg>`,
+            triangle: (color, size) => `
+                <svg width="${size * 4}" height="${size * 4}" viewBox="0 0 32 32">
+                    <polygon class="gl-ch-part-stroke" points="16,5 27,25 5,25" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" />
+                    <circle class="gl-ch-part-fill" cx="16" cy="18" r="1.8" fill="${color}" />
+                </svg>`,
+            diamond: (color, size) => `
+                <div class="gl-ch-part-border" style="width:${size * 2.4}px;height:${size * 2.4}px;border:2px solid ${color};transform:rotate(45deg);display:flex;align-items:center;justify-content:center;box-shadow:0 0 3px #000;">
+                    <div class="gl-ch-part-bg" style="width:3px;height:3px;background:${color};border-radius:50%;"></div>
+                </div>`,
+            brackets: (color, size) => `
+                <div style="position:relative;width:${size * 3.6}px;height:${size * 2.6}px;display:flex;align-items:center;justify-content:space-between;">
+                    <div class="gl-ch-part-border" style="width:25%;height:100%;border-left:2px solid ${color};border-top:2px solid ${color};border-bottom:2px solid ${color};"></div>
+                    <div class="gl-ch-part-bg" style="width:3.5px;height:3.5px;background:${color};border-radius:50%;"></div>
+                    <div class="gl-ch-part-border" style="width:25%;height:100%;border-right:2px solid ${color};border-top:2px solid ${color};border-bottom:2px solid ${color};"></div>
+                </div>`,
+            none: () => ''
+        };
+
+        // --- ELEMENTO MIRA CENTRAL ---
+        const crosshair = document.createElement('div');
+        crosshair.id = 'gl-custom-crosshair';
+        Object.assign(crosshair.style, {
+            position: 'fixed',
+            top: '50%',
+            left: '50%',
+            transform: 'translate(-50%, -50%)',
+            pointerEvents: 'none',
+            zIndex: '2147483647',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center'
+        });
+
+        // --- ARCO CURVO DECORATIVO LIMPIO ---
+        const arcHud = document.createElement('div');
+        arcHud.id = 'gl-arc-hud';
+        Object.assign(arcHud.style, {
+            position: 'fixed',
+            top: '50%',
+            left: '50%',
+            transform: 'translate(-50%, -50%)',
+            width: '170px',
+            height: '150px',
+            pointerEvents: 'none',
+            zIndex: '2147483646',
+            userSelect: 'none'
+        });
+
+        arcHud.innerHTML = `
+            <svg width="170" height="150" viewBox="0 0 170 150" style="overflow:visible;">
+                <path d="M 118 125 A 62 62 0 0 0 118 25" fill="none" stroke="rgba(12, 12, 12, 0.85)" stroke-width="14" stroke-linecap="round" />
+                <path d="M 118 125 A 62 62 0 0 0 118 25" fill="none" stroke="#444" stroke-width="14" stroke-linecap="round" opacity="0.45" />
+                <path id="gl-arc-fill" d="M 118 125 A 62 62 0 0 0 118 25" fill="none" stroke="#00ff00" stroke-width="10" stroke-linecap="round"
+                      stroke-dasharray="116" stroke-dashoffset="116" style="filter: drop-shadow(0 0 6px #00ff00);" />
+            </svg>
+        `;
+
+        // --- ELEMENTO RELOJ LIVESPLIT (ARRIBA A LA IZQUIERDA) ---
+        const timerBox = document.createElement('div');
+        timerBox.id = 'gl-livesplit-box';
+        Object.assign(timerBox.style, {
+            position: 'fixed',
+            top: '15px',
+            left: '15px',
+            backgroundColor: 'rgba(10, 10, 10, 0.85)',
+            border: '1px solid #333',
+            borderRadius: '6px',
+            padding: '8px 14px',
+            zIndex: '2147483647',
+            fontFamily: "'Courier New', Consolas, monospace",
+            boxShadow: '0 4px 10px rgba(0,0,0,0.6)',
+            userSelect: 'none',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'flex-end'
+        });
+
+        timerBox.innerHTML = `
+            <div id="gl-timer-display" style="font-size:28px;font-weight:900;color:#00e676;text-shadow:0 0 8px rgba(0,230,118,0.4);letter-spacing:1px;line-height:1.1;">
+                00:00<span style="font-size:18px;">.00</span>
+            </div>
+            <div style="display:flex;gap:6px;margin-top:6px;align-items:center;">
+                <span style="font-size:10px;color:#aaa;font-family:Arial,sans-serif;">[L: Play | N: RGB]</span>
+                <button id="gl-timer-toggle" style="background:#1b5e20;color:#fff;border:1px solid #2e7d32;border-radius:3px;padding:2px 8px;font-size:11px;cursor:pointer;font-family:Arial,sans-serif;font-weight:bold;">Iniciar</button>
+                <button id="gl-timer-reset" title="Reiniciar (Shift + L)" style="background:#333;color:#ddd;border:1px solid #555;border-radius:3px;padding:2px 8px;font-size:11px;cursor:pointer;font-family:Arial,sans-serif;">Reiniciar</button>
+            </div>
+        `;
+
+        // --- TECLADO VISUAL GRANNY KEYSTROKES (ABAJO A LA IZQUIERDA) ---
+        const keystrokesBox = document.createElement('div');
+        keystrokesBox.id = 'gl-keystrokes-box';
+        Object.assign(keystrokesBox.style, {
+            position: 'fixed',
+            bottom: '12px',
+            left: '12px',
+            zIndex: '2147483647',
+            pointerEvents: 'none',
+            userSelect: 'none',
+            fontFamily: 'Arial, sans-serif',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '3px'
+        });
+
+        const keyBaseStyle = `
+            background: rgba(15, 15, 15, 0.82);
+            color: #fff;
+            border: 1px solid #444;
+            border-radius: 5px;
+            font-weight: bold;
+            font-size: 11px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            box-shadow: 0 2px 6px rgba(0,0,0,0.5);
+            transition: transform 0.05s ease, background-color 0.05s ease;
+            line-height: 1.1;
+        `;
+
+        keystrokesBox.innerHTML = `
+            <div style="display:flex;gap:3px;">
+                <div class="gl-key" data-code="KeyE" style="${keyBaseStyle} width:44px;height:40px;">
+                    <span>E</span>
+                    <span style="font-size:7.5px;color:#aaa;font-weight:normal;">Interactuar</span>
+                </div>
+                <div class="gl-key" data-code="KeyW" style="${keyBaseStyle} width:44px;height:40px;">
+                    <span>W</span>
+                </div>
+                <div class="gl-key" data-code="KeyR" style="${keyBaseStyle} width:44px;height:40px;">
+                    <span>R</span>
+                    <span style="font-size:7.5px;color:#aaa;font-weight:normal;">Disparar</span>
+                </div>
+            </div>
+            <div style="display:flex;gap:3px;">
+                <div class="gl-key" data-code="KeyA" style="${keyBaseStyle} width:44px;height:40px;">
+                    <span>A</span>
+                </div>
+                <div class="gl-key" data-code="KeyS" style="${keyBaseStyle} width:44px;height:40px;">
+                    <span>S</span>
+                </div>
+                <div class="gl-key" data-code="KeyD" style="${keyBaseStyle} width:44px;height:40px;">
+                    <span>D</span>
+                </div>
+            </div>
+            <div style="display:flex;gap:3px;">
+                <div class="gl-key" data-code="KeyC" style="${keyBaseStyle} width:67px;height:32px;">
+                    <span>C <span style="font-size:8.5px;color:#aaa;font-weight:normal;">(Agachar)</span></span>
+                </div>
+                <div class="gl-key" data-code="KeyF" style="${keyBaseStyle} width:68px;height:32px;">
+                    <span>F <span style="font-size:8.5px;color:#aaa;font-weight:normal;">(Trampa)</span></span>
+                </div>
+            </div>
+            <div style="display:flex;gap:3px;">
+                <div class="gl-key" data-code="Space" style="${keyBaseStyle} width:138px;height:28px;">
+                    <span>SPACE <span style="font-size:8.5px;color:#aaa;font-weight:normal;">(Soltar)</span></span>
+                </div>
+            </div>
+        `;
+
+        // --- MENÚ FLOTANTE (ARRIBA A LA DERECHA) ---
+        const menu = document.createElement('div');
+        menu.id = 'gl-mod-menu';
+        Object.assign(menu.style, {
+            position: 'fixed',
+            top: '15px',
+            right: '15px',
+            backgroundColor: 'rgba(18, 18, 18, 0.92)',
+            color: '#fff',
+            padding: '10px 14px',
+            borderRadius: '8px',
+            border: '1px solid #d32f2f',
+            fontFamily: 'Arial, sans-serif',
+            fontSize: '12.5px',
+            zIndex: '2147483647',
+            width: '265px',
+            maxHeight: '92vh',
+            overflowY: 'auto',
+            boxShadow: '0 4px 12px rgba(0,0,0,0.6)',
+            transition: 'width 0.15s ease'
+        });
+
+        const presetBtnStyle = `background:#2c2c2c;color:#ddd;border:1px solid #555;border-radius:4px;padding:4px 2px;cursor:pointer;font-size:10.5px;font-weight:bold;text-align:center;`;
+
+        menu.innerHTML = `
+            <div style="font-weight:bold;color:#ff5252;display:flex;justify-content:space-between;align-items:center;">
+                <div style="display:flex;align-items:center;gap:8px;">
+                    <span id="gl-menu-title">Granny Tools</span>
+                    <span id="gl-fps-badge" style="background:#222;color:#00e676;border:1px solid #00e676;padding:1px 6px;border-radius:4px;font-size:11px;font-family:monospace;">-- FPS</span>
+                </div>
+                <button id="gl-min-btn" title="Minimizar / Restaurar" style="background:#2c2c2c;color:#fff;border:1px solid #555;border-radius:4px;width:24px;height:22px;cursor:pointer;font-weight:bold;line-height:1;display:flex;align-items:center;justify-content:center;">—</button>
+            </div>
+
+            <div id="gl-menu-body" style="margin-top:8px;">
+                <label style="display:block;margin-bottom:3px;">Estilo de Mira (16 variedades):</label>
+                <select id="gl-ch-type" style="width:100%;margin-bottom:6px;background:#2c2c2c;color:#fff;border:1px solid #555;padding:4px;border-radius:4px;">
+                    <option value="dot">1. Punto Central</option>
+                    <option value="hollowDot">2. Punto Hueco (Anillo Fino)</option>
+                    <option value="cross">3. Cruz Clásica</option>
+                    <option value="miniCross">4. Cruz Pequeña (Precisión)</option>
+                    <option value="crossDot">5. Cruz + Punto</option>
+                    <option value="circle">6. Círculo</option>
+                    <option value="circleDot" selected>7. Círculo + Punto</option>
+                    <option value="doubleCircle">8. Doble Círculo</option>
+                    <option value="tactical">9. Mira Táctica (Abierta)</option>
+                    <option value="tacticalDot">10. Mira Táctica + Punto</option>
+                    <option value="xMark">11. Cruz en X</option>
+                    <option value="openX">12. Cruz en X Abierta</option>
+                    <option value="chevron">13. Flecha / Chevron (^)</option>
+                    <option value="triangle">14. Triángulo</option>
+                    <option value="diamond">15. Diamante / Rombo</option>
+                    <option value="brackets">16. Corchetes [ · ]</option>
+                    <option value="none">Ocultar Mira</option>
+                </select>
+
+                <div style="display:flex;gap:8px;margin-bottom:6px;align-items:center;">
+                    <div style="flex:1;">
+                        <label style="display:block;margin-bottom:2px;">Color Mira:</label>
+                        <div style="display:flex;align-items:center;gap:4px;">
+                            <input type="color" id="gl-ch-color" value="#00ff00" style="width:32px;height:24px;border:none;background:none;cursor:pointer;">
+                            <label style="font-size:11px;display:flex;align-items:center;gap:3px;cursor:pointer;">
+                                <input type="checkbox" id="gl-ch-rainbow"> Rainbow [Ñ]
+                            </label>
+                        </div>
+                    </div>
+                    <div style="flex:1;">
+                        <label style="display:block;margin-bottom:2px;">Tamaño: <span id="gl-size-val">6</span></label>
+                        <input type="range" id="gl-ch-size" min="2" max="25" value="6" style="width:100%;">
+                    </div>
+                </div>
+
+                <!-- ARCO DECORATIVO Y TURBO E -->
+                <div style="background:rgba(255,255,255,0.04);border:1px solid #333;border-radius:6px;padding:6px 8px;margin-bottom:8px;">
+                    <label style="font-size:11.5px;display:flex;align-items:center;gap:5px;cursor:pointer;margin-bottom:4px;">
+                        <input type="checkbox" id="gl-arc-toggle" checked> Arco Decorativo en Mira
+                    </label>
+                    <label style="font-size:11.5px;display:flex;align-items:center;gap:5px;cursor:pointer;color:#00e676;font-weight:bold;">
+                        <input type="checkbox" id="gl-turbo-e" checked> Turbo E (Agarre ultrarrápido)
+                    </label>
+                </div>
+
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
+                    <label>Reloj [N]:</label>
+                    <select id="gl-timer-mode" style="background:#2c2c2c;color:#fff;border:1px solid #555;padding:3px 6px;border-radius:4px;font-size:11.5px;">
+                        <option value="green" selected>Verde Clásico</option>
+                        <option value="rainbow">Rainbow (RGB)</option>
+                        <option value="hidden">Ocultar Reloj</option>
+                    </select>
+                </div>
+
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                    <label>Teclado Granny:</label>
+                    <select id="gl-keys-mode" style="background:#2c2c2c;color:#fff;border:1px solid #555;padding:3px 6px;border-radius:4px;font-size:11.5px;">
+                        <option value="green" selected>Visible (Verde)</option>
+                        <option value="rainbow">Visible (Rainbow)</option>
+                        <option value="hidden">Ocultar Teclado</option>
+                    </select>
+                </div>
+
+                <hr style="border:0;border-top:1px solid #333;margin:7px 0;">
+
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                    <label>Límite de FPS:</label>
+                    <input type="number" id="gl-fps-input" min="0" max="1000" value="0" placeholder="0 = Max" style="width:70px;background:#2c2c2c;color:#00e676;font-weight:bold;border:1px solid #555;padding:2px 5px;border-radius:4px;text-align:right;">
+                </div>
+                <select id="gl-fps-preset" style="width:100%;margin-bottom:6px;background:#2c2c2c;color:#fff;border:1px solid #555;padding:4px;border-radius:4px;">
+                    <option value="0" selected>Sin Límite (Máximo FPS)</option>
+                    <option value="15">15 FPS (Modo Lag)</option>
+                    <option value="30">30 FPS (Estable)</option>
+                    <option value="60">60 FPS (Estándar)</option>
+                    <option value="120">120 FPS (Fluido)</option>
+                    <option value="144">144 FPS (Gamer)</option>
+                    <option value="240">240 FPS (Ultra)</option>
+                </select>
+
+                <hr style="border:0;border-top:1px solid #333;margin:7px 0;">
+
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
+                    <label>Volumen:</label>
+                    <input type="text" id="gl-vol-text" value="100" style="width:120px;background:#2c2c2c;color:#00e676;font-weight:bold;border:1px solid #555;padding:3px 6px;border-radius:4px;text-align:right;font-size:12px;">
+                </div>
+                <div style="display:grid;grid-template-columns:repeat(4, 1fr);gap:4px;">
+                    <button class="gl-vol-preset" data-vol="100" style="${presetBtnStyle}">100%</button>
+                    <button class="gl-vol-preset" data-vol="300" style="${presetBtnStyle}">300%</button>
+                    <button class="gl-vol-preset" data-vol="500" style="${presetBtnStyle}">500%</button>
+                    <button class="gl-vol-preset" data-vol="1000" style="${presetBtnStyle}">1000%</button>
+                    <button class="gl-vol-preset" data-vol="2000" style="${presetBtnStyle}">2000%</button>
+                    <button class="gl-vol-preset" data-vol="3000" style="${presetBtnStyle}">3000%</button>
+                    <button class="gl-vol-preset" data-vol="5000" style="${presetBtnStyle}">5000%</button>
+                    <button class="gl-vol-preset" data-vol="10000" style="${presetBtnStyle}">10000%</button>
+                    <button class="gl-vol-preset" data-vol="50000" style="${presetBtnStyle}">50K%</button>
+                    <button class="gl-vol-preset" data-vol="100000" style="${presetBtnStyle}">100K%</button>
+                    <button class="gl-vol-preset" data-vol="1000000" style="${presetBtnStyle}">1M%</button>
+                    <button class="gl-vol-preset" data-vol="1000000000000000000000000000000" style="${presetBtnStyle} color:#ff5252;border-color:#d32f2f;">MAX</button>
+                </div>
+            </div>
+        `;
+
+        document.body.appendChild(arcHud);
+        document.body.appendChild(crosshair);
+        document.body.appendChild(timerBox);
+        document.body.appendChild(keystrokesBox);
+        document.body.appendChild(menu);
+
+        // Referencias DOM
+        const minBtn = document.getElementById('gl-min-btn');
+        const menuBody = document.getElementById('gl-menu-body');
+        const menuTitle = document.getElementById('gl-menu-title');
+        const fpsBadge = document.getElementById('gl-fps-badge');
+        const fpsInput = document.getElementById('gl-fps-input');
+        const fpsPreset = document.getElementById('gl-fps-preset');
+        const typeSelect = document.getElementById('gl-ch-type');
+        const colorInput = document.getElementById('gl-ch-color');
+        const chRainbow = document.getElementById('gl-ch-rainbow');
+        const sizeInput = document.getElementById('gl-ch-size');
+        const sizeVal = document.getElementById('gl-size-val');
+        const arcToggle = document.getElementById('gl-arc-toggle');
+        const arcFill = document.getElementById('gl-arc-fill');
+        const turboECheck = document.getElementById('gl-turbo-e');
+        const timerMode = document.getElementById('gl-timer-mode');
+        const timerDisplay = document.getElementById('gl-timer-display');
+        const timerToggle = document.getElementById('gl-timer-toggle');
+        const timerReset = document.getElementById('gl-timer-reset');
+        const keysMode = document.getElementById('gl-keys-mode');
+        const volText = document.getElementById('gl-vol-text');
+        const presetButtons = menu.querySelectorAll('.gl-vol-preset');
+
+        // Protección contra Unity para cajas de texto
+        [volText, fpsInput].forEach(inputEl => {
+            ['keydown', 'keyup', 'keypress'].forEach(evtName => {
+                inputEl.addEventListener(evtName, (e) => {
+                    e.stopPropagation();
+                });
+            });
+            inputEl.addEventListener('focus', () => {
+                inputEl.select();
+            });
+        });
+
+        // --- LÓGICA MINIMIZAR VENTANA (— / +) ---
+        let isMinimized = false;
+        minBtn.addEventListener('click', () => {
+            isMinimized = !isMinimized;
+            if (isMinimized) {
+                menuBody.style.display = 'none';
+                menuTitle.style.display = 'none';
+                menu.style.width = 'auto';
+                menu.style.padding = '6px 10px';
+                minBtn.textContent = '+';
+            } else {
+                menuBody.style.display = 'block';
+                menuTitle.style.display = 'inline';
+                menu.style.width = '265px';
+                menu.style.padding = '10px 14px';
+                minBtn.textContent = '—';
+            }
+        });
+
+        arcToggle.addEventListener('change', () => {
+            arcHud.style.display = arcToggle.checked ? 'block' : 'none';
+        });
+
+        // --- LÓGICA CRONÓMETRO LIVESPLIT ---
+        let timerRunning = false;
+        let timerStartTime = 0;
+        let timerElapsed = 0;
+
+        function formatLiveTime(ms) {
+            const totalSeconds = Math.floor(ms / 1000);
+            const hours = Math.floor(totalSeconds / 3600);
+            const minutes = Math.floor((totalSeconds % 3600) / 60);
+            const seconds = totalSeconds % 60;
+            const centiseconds = Math.floor((ms % 1000) / 10);
+
+            const mm = String(minutes).padStart(2, '0');
+            const ss = String(seconds).padStart(2, '0');
+            const cc = String(centiseconds).padStart(2, '0');
+
+            if (hours > 0) {
+                return `${hours}:${mm}:${ss}<span style="font-size:18px;">.${cc}</span>`;
+            }
+            return `${mm}:${ss}<span style="font-size:18px;">.${cc}</span>`;
+        }
+
+        function toggleTimer() {
+            if (!timerRunning) {
+                timerRunning = true;
+                timerStartTime = performance.now() - timerElapsed;
+                timerToggle.textContent = 'Pausar';
+                timerToggle.style.background = '#b71c1c';
+                timerToggle.style.borderColor = '#d32f2f';
+            } else {
+                timerRunning = false;
+                timerElapsed = performance.now() - timerStartTime;
+                timerToggle.textContent = 'Seguir';
+                timerToggle.style.background = '#1b5e20';
+                timerToggle.style.borderColor = '#2e7d32';
+            }
+        }
+
+        function resetTimer() {
+            timerRunning = false;
+            timerElapsed = 0;
+            timerDisplay.innerHTML = `00:00<span style="font-size:18px;">.00</span>`;
+            timerToggle.textContent = 'Iniciar';
+            timerToggle.style.background = '#1b5e20';
+            timerToggle.style.borderColor = '#2e7d32';
+        }
+
+        function applyTimerMode() {
+            if (timerMode.value === 'hidden') {
+                timerBox.style.display = 'none';
+            } else {
+                timerBox.style.display = 'flex';
+                if (timerMode.value === 'green') {
+                    timerDisplay.style.color = '#00e676';
+                    timerDisplay.style.textShadow = '0 0 8px rgba(0,230,118,0.4)';
+                }
+            }
+        }
+
+        timerToggle.addEventListener('click', toggleTimer);
+        timerReset.addEventListener('click', resetTimer);
+        timerMode.addEventListener('change', applyTimerMode);
+
+        // --- LÓGICA TECLADO VISUAL GRANNY + TURBO E + DISPARO CON R ---
+        const pressedKeys = new Set();
+        const keyElements = {};
+        keystrokesBox.querySelectorAll('.gl-key').forEach(el => {
+            keyElements[el.dataset.code] = el;
+        });
+
+        keysMode.addEventListener('change', () => {
+            keystrokesBox.style.display = (keysMode.value === 'hidden') ? 'none' : 'flex';
+        });
+
+        function triggerShootClick(type) {
+            const canvas = document.querySelector('canvas');
+            if (!canvas) return;
+            const rect = canvas.getBoundingClientRect();
+            const centerX = rect.left + rect.width / 2;
+            const centerY = rect.top + rect.height / 2;
+
+            const mouseEvent = new MouseEvent(type, {
+                bubbles: true,
+                cancelable: true,
+                view: window,
+                button: 0,
+                buttons: type === 'mousedown' ? 1 : 0,
+                clientX: centerX,
+                clientY: centerY
+            });
+            canvas.dispatchEvent(mouseEvent);
+        }
+
+        let turboEInterval = null;
+        function startTurboE() {
+            if (turboEInterval) return;
+            turboEInterval = setInterval(() => {
+                if (!pressedKeys.has('KeyE') || !turboECheck.checked) {
+                    stopTurboE();
+                    return;
+                }
+                const canvas = document.querySelector('canvas');
+                if (!canvas) return;
+                const down = new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', keyCode: 69, which: 69, bubbles: true });
+                const up = new KeyboardEvent('keyup', { key: 'e', code: 'KeyE', keyCode: 69, which: 69, bubbles: true });
+                canvas.dispatchEvent(down);
+                canvas.dispatchEvent(up);
+            }, 45);
+        }
+
+        function stopTurboE() {
+            if (turboEInterval) {
+                clearInterval(turboEInterval);
+                turboEInterval = null;
+            }
+        }
+
+        window.addEventListener('keydown', (e) => {
+            if (document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'SELECT')) {
+                return;
+            }
+
+            const code = e.code;
+            const key = e.key.toLowerCase();
+
+            if (keyElements[code] && !pressedKeys.has(code)) {
+                pressedKeys.add(code);
+                keyElements[code].style.transform = 'scale(0.92)';
+
+                if (code === 'KeyR') {
+                    triggerShootClick('mousedown');
+                }
+                if (code === 'KeyE' && turboECheck.checked) {
+                    startTurboE();
+                }
+            }
+
+            if (key === 'l') {
+                if (e.shiftKey) {
+                    resetTimer();
+                } else {
+                    toggleTimer();
+                }
+            } else if (key === 'n') {
+                timerMode.value = (timerMode.value === 'rainbow') ? 'green' : 'rainbow';
+                applyTimerMode();
+            } else if (key === 'ñ') {
+                chRainbow.checked = !chRainbow.checked;
+                if (!chRainbow.checked) {
+                    renderCrosshair();
+                }
+            }
+        });
+
+        window.addEventListener('keyup', (e) => {
+            const code = e.code;
+            if (keyElements[code]) {
+                pressedKeys.delete(code);
+                keyElements[code].style.transform = 'scale(1)';
+                keyElements[code].style.backgroundColor = 'rgba(15, 15, 15, 0.82)';
+                keyElements[code].style.color = '#fff';
+                keyElements[code].style.boxShadow = '0 2px 6px rgba(0,0,0,0.5)';
+
+                if (code === 'KeyR') {
+                    triggerShootClick('mouseup');
+                    triggerShootClick('click');
+                }
+                if (code === 'KeyE') {
+                    stopTurboE();
+                }
+            }
+        });
+
+        // --- LÓGICA SELECTOR DE FPS ---
+        fpsPreset.addEventListener('change', () => {
+            const val = parseInt(fpsPreset.value, 10);
+            targetFPS = val;
+            fpsInput.value = val;
+        });
+
+        fpsInput.addEventListener('input', () => {
+            const val = parseInt(fpsInput.value, 10);
+            if (!isNaN(val) && val >= 0) {
+                targetFPS = val;
+                const optionExists = Array.from(fpsPreset.options).some(opt => parseInt(opt.value, 10) === val);
+                if (optionExists) {
+                    fpsPreset.value = val.toString();
+                }
+            }
+        });
+
+        // --- LÓGICA CROSSHAIR ---
+        function renderCrosshair() {
+            const type = typeSelect.value;
+            const color = colorInput.value;
+            const size = parseInt(sizeInput.value, 10);
+            sizeVal.textContent = size;
+            crosshair.innerHTML = styles[type](color, size);
+        }
+
+        typeSelect.addEventListener('change', renderCrosshair);
+        colorInput.addEventListener('input', () => {
+            chRainbow.checked = false;
+            renderCrosshair();
+        });
+        chRainbow.addEventListener('change', () => {
+            if (!chRainbow.checked) {
+                renderCrosshair();
+            }
+        });
+        sizeInput.addEventListener('input', renderCrosshair);
+
+        // --- BUCLE PRINCIPAL ---
+        let frames = 0;
+        let lastFpsTime = performance.now();
+        let hue = 0;
+        let reachValue = 0;
+        const arcTotalLength = 116;
+
+        function mainLoop(now) {
+            if (timerRunning) {
+                timerElapsed = now - timerStartTime;
+                timerDisplay.innerHTML = formatLiveTime(timerElapsed);
+            }
+
+            hue = (hue + 2) % 360;
+            const rainbowColor = `hsl(${hue}, 100%, 50%)`;
+
+            // 1. Mira Rainbow (soporta divs y SVGs)
+            if (chRainbow.checked) {
+                crosshair.querySelectorAll('.gl-ch-part-bg').forEach(el => {
+                    el.style.background = rainbowColor;
+                });
+                crosshair.querySelectorAll('.gl-ch-part-border').forEach(el => {
+                    el.style.borderColor = rainbowColor;
+                });
+                crosshair.querySelectorAll('.gl-ch-part-stroke').forEach(el => {
+                    el.setAttribute('stroke', rainbowColor);
+                });
+                crosshair.querySelectorAll('.gl-ch-part-fill').forEach(el => {
+                    el.setAttribute('fill', rainbowColor);
+                });
+            }
+
+            // 2. Reloj Rainbow
+            if (timerMode.value === 'rainbow') {
+                timerDisplay.style.color = rainbowColor;
+                timerDisplay.style.textShadow = `0 0 8px ${rainbowColor}`;
+            }
+
+            // 3. Teclas presionadas
+            pressedKeys.forEach(code => {
+                const el = keyElements[code];
+                if (el) {
+                    const activeColor = (keysMode.value === 'rainbow') ? rainbowColor : '#00e676';
+                    el.style.backgroundColor = activeColor;
+                    el.style.color = '#000';
+                    el.style.boxShadow = `0 0 12px ${activeColor}`;
+                }
+            });
+
+            // 4. Actualizar Arco Decorativo Limpio
+            if (arcToggle.checked) {
+                if (pressedKeys.has('KeyW')) {
+                    reachValue = Math.min(100, reachValue + 2.4);
+                } else if (pressedKeys.has('KeyS')) {
+                    reachValue = Math.max(0, reachValue - 4.0);
+                } else {
+                    reachValue = Math.max(0, reachValue - 1.5);
+                }
+
+                const offset = arcTotalLength - (arcTotalLength * (reachValue / 100));
+                arcFill.setAttribute('stroke-dashoffset', offset.toFixed(1));
+
+                const arcColor = chRainbow.checked ? rainbowColor : colorInput.value;
+                arcFill.setAttribute('stroke', arcColor);
+                arcFill.style.filter = `drop-shadow(0 0 6px ${arcColor})`;
+            }
+
+            // 5. Medidor de FPS
+            frames++;
+            if (now - lastFpsTime >= 500) {
+                const rawFPS = Math.round((frames * 1000) / (now - lastFpsTime));
+                const displayedFPS = (targetFPS > 0 && targetFPS < rawFPS) ? targetFPS : rawFPS;
+
+                fpsBadge.textContent = `${displayedFPS} FPS`;
+                if (displayedFPS >= 50) {
+                    fpsBadge.style.color = '#00e676';
+                    fpsBadge.style.borderColor = '#00e676';
+                } else if (displayedFPS >= 30) {
+                    fpsBadge.style.color = '#ffea00';
+                    fpsBadge.style.borderColor = '#ffea00';
+                } else {
+                    fpsBadge.style.color = '#ff5252';
+                    fpsBadge.style.borderColor = '#ff5252';
+                }
+                frames = 0;
+                lastFpsTime = now;
+            }
+
+            origRAF.call(window, mainLoop);
+        }
+        origRAF.call(window, mainLoop);
+
+        // --- BOTONES TÁCTILES DE VOLUMEN + CAJA DE TEXTO ---
+        function highlightActivePreset(valStr) {
+            presetButtons.forEach(btn => {
+                if (btn.dataset.vol === valStr) {
+                    btn.style.background = '#1b5e20';
+                    btn.style.color = '#fff';
+                    btn.style.borderColor = '#00e676';
+                } else {
+                    btn.style.background = '#2c2c2c';
+                    btn.style.color = btn.textContent === 'MAX' ? '#ff5252' : '#ddd';
+                    btn.style.borderColor = btn.textContent === 'MAX' ? '#d32f2f' : '#555';
+                }
+            });
+        }
+
+        volText.addEventListener('input', () => {
+            const cleanVal = volText.value.replace(/[^0-9.eE+]/g, '');
+            const percent = Number(cleanVal);
+            if (!isNaN(percent) && percent >= 0) {
+                updateVolume(percent / 100);
+                highlightActivePreset(cleanVal);
+            }
+        });
+
+        presetButtons.forEach(btn => {
+            btn.addEventListener('click', () => {
+                const p = btn.dataset.vol;
+                volText.value = p;
+                updateVolume(Number(p) / 100);
+                highlightActivePreset(p);
+            });
+        });
+
+        highlightActivePreset('100');
+        renderCrosshair();
+        setInterval(hookMediaElements, 2000);
+    }
+
+    if (document.readyState === 'loading') {
+        window.addEventListener('DOMContentLoaded', initUI);
+    } else {
+        initUI();
+    }
+})();
+</script>
 </head>
 <body>
-  <div style="position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.92); color:#fbbf24; z-index:99999; display:flex; flex-direction:column; justify-content:center; align-items:center; text-align:center; padding:20px; font-family:sans-serif;">
-  <h1 style="font-size:3rem; margin-bottom:10px;">⚠️ NUEVA ACTUALIZACIÓN ⚠️</h1>
-  <p style="font-size:1.8rem; color:white;">Pídele al creador la nueva actualización</p>
-</div>
-
 <div id="wrap"><div id="stage">
   <canvas id="unity-canvas" tabindex="-1"></canvas>
-
   <div id="loading">
     <div class="title">GRANNY: LEGACY</div>
     <div class="sub" id="sub-status">Cargando título…</div>
